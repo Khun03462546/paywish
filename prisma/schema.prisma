@@ -11,3 +11,163 @@ generator client {
 datasource db {
   provider = "postgresql"
 }
+
+// ลักษณะของรายได้ (แสดงผล/จัดกลุ่ม)
+enum IncomeType{
+  SALARY
+  BONUS
+  OVERTIME
+  COMMISSION
+  FREELANCE
+  OTHER
+}
+
+// มาตตราเงินได้พึงประเมิน - เอาไว้คำนวนภาษีเบื้องต้น(หักค่าใช้จ่ายตามอัตรา)
+enum IncomeSection{
+  s40_1 // เงินเดือน โบนัส ค่าOT 
+  s40_2 // ค่าจ้างทั่วไป/ค่านายหน้า
+  s40_3 // ค่าลิขสิทธิ์
+  s40_4 // ดอกเบี้ย
+  s40_5 // ค่าเช่า
+  s40_6 // วิชาชีพอิสระ
+  s40_7 // รับเหมา
+  s40_8 // ธุรกิจ พาณิชย์ อื่นๆ
+}
+
+// ไม่มี PERSONAL เพราะลดหย่อนส่วนตัวเป็นค่าคงที่ของปี อยู่ใน TaxYear.taxRules
+enum DeductionType {
+  SPOUSE
+  CHILD
+  PARENT
+  INSURANCE
+  PROVIDENT_FUND
+  SOCIAL_SECURITY
+  RMF
+  THAIESG
+  DONATION
+  OTHER
+}
+
+enum AttachmentKind {
+  RECEIPT // ใบเสร็จ/ใบกำกับภาษี (รายจ่าย)
+  WITHHOLDING_CERT // หนังสือรับรองหัก ณ ที่จ่าย 50 ทวิ (รายรับ)
+  DEDUCTION_PROOF // หลักฐานลดหย่อน เช่น กรมธรรม์ ใบเสร็จบริจาค
+  OTHER
+}
+
+// ───────────── Models ─────────────
+
+// ถ้าใช้ Supabase Auth ให้ใส่ id = auth user id ตอนสร้าง (ไม่มี password ในตารางนี้)
+model User {
+  id        String   @id @default(uuid())
+  email     String   @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  incomes         Income[]
+  expenses        Expense[]
+  expenseCategories ExpenseCategory[]
+  deductions      TaxDeduction[]
+  attachments     Attachment[]
+}
+
+// กฎภาษีรายปี: อัตราขั้นบันได ลดหย่อนส่วนตัว อัตราหักเหมา เพดานลดหย่อนแต่ละประเภท
+model TaxYear {
+  id        String   @id @default(uuid())
+  year      Int      @unique // ค.ศ. (แสดงเป็น พ.ศ. ที่หน้าเว็บ)
+  taxRules  Json
+  createdAt DateTime @default(now())
+
+  deductions TaxDeduction[]
+}
+
+model Income {
+  id          String        @id @default(uuid())
+  userId      String
+  type        IncomeType
+  section     IncomeSection
+  amount      Decimal       @db.Decimal(12, 2)
+  withheldTax Decimal       @default(0) @db.Decimal(12, 2) // ภาษีที่ถูกหัก ณ ที่จ่าย
+  payer       String?
+  description String?
+  date        DateTime      @db.Date
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
+
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  attachments Attachment[]
+
+  @@index([userId, date])
+}
+
+model ExpenseCategory {
+  id        String   @id @default(uuid())
+  userId    String
+  name      String
+  createdAt DateTime @default(now())
+
+  user     User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expenses Expense[]
+
+  @@unique([userId, name])
+}
+
+model Expense {
+  id          String   @id @default(uuid())
+  userId      String
+  categoryId  String
+  amount      Decimal  @db.Decimal(12, 2)
+  isBusiness  Boolean  @default(false) // true = ใช้เป็นค่าใช้จ่ายตามจริงของเงินได้ธุรกิจ/อิสระได้
+  description String?
+  date        DateTime @db.Date
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  user        User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  category    ExpenseCategory @relation(fields: [categoryId], references: [id]) // ลบหมวดที่ยังมีรายจ่ายไม่ได้
+  attachments Attachment[]
+
+  @@index([userId, date])
+}
+
+model TaxDeduction {
+  id          String        @id @default(uuid())
+  userId      String
+  taxYearId   String
+  type        DeductionType
+  amount      Decimal       @db.Decimal(12, 2)
+  description String?
+  createdAt   DateTime      @default(now())
+
+  user        User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  taxYear     TaxYear      @relation(fields: [taxYearId], references: [id])
+  attachments Attachment[]
+
+  @@index([userId, taxYearId])
+}
+
+// ไฟล์แนบ: ผูกกับ "รายการเดียว" จากสามอย่าง (income / expense / deduction)
+// Prisma ยังไม่มี CHECK constraint → ตรวจใน code ว่ามี FK ตั้งไว้ตัวเดียวพอดี
+model Attachment {
+  id          String         @id @default(uuid())
+  userId      String
+  kind        AttachmentKind
+  fileName    String // ชื่อเดิมของไฟล์
+  storagePath String // path/key ในที่เก็บไฟล์ (ไม่เก็บตัวไฟล์ใน DB)
+  mimeType    String
+  sizeBytes   Int
+  createdAt   DateTime       @default(now())
+
+  incomeId    String?
+  expenseId   String?
+  deductionId String?
+
+  user      User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  income    Income?       @relation(fields: [incomeId], references: [id], onDelete: Cascade)
+  expense   Expense?      @relation(fields: [expenseId], references: [id], onDelete: Cascade)
+  deduction TaxDeduction? @relation(fields: [deductionId], references: [id], onDelete: Cascade)
+
+  @@index([incomeId])
+  @@index([expenseId])
+  @@index([deductionId])
+}
